@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import random
 import asyncio
 import discord
@@ -49,30 +50,581 @@ BOYS_LOGS_CHANNEL_ID = 1566594185182576681
 REVIEWER_ROLE_ID = 1574877821623472249
 
 # ==========================================
-# إعدادات لعبة الروليت (الروم المخصص + تايمر 60 ثانية)
+# إعدادات Roulette Battle (الروم + النقاط + المتجر)
 # ==========================================
 GAMES_CHANNEL_ID = 1565981883177631904
-LOBBY_START_SECONDS = 60
+WIN_REWARD_POINTS = 20
+MIN_PLAYERS = 2
+ROULETTE_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "roulette_db.json")
+ROULETTE_DB_LOCK = asyncio.Lock()
 
-ACTIVE_GAMES: dict[int, dict] = {}
+SHOP_ITEMS = {
+    "shield": {
+        "id": "shield",
+        "name": "الدرع",
+        "emoji": "🛡️",
+        "price": 15,
+        "desc": "يحمي اللاعب من الإقصاء مرة واحدة عند اختياره للإقصاء."
+    },
+    "counter": {
+        "id": "counter",
+        "name": "الهجمة المرتدة",
+        "emoji": "⚔️",
+        "price": 25,
+        "desc": "إذا حاول لاعب إخراجك، ترد الهجمة عليه وتقصيه بدلاً منك."
+    },
+    "protection": {
+        "id": "protection",
+        "name": "الحماية",
+        "emoji": "❤️",
+        "price": 20,
+        "desc": "تمنع استهدافك أو اختيارك لمدة جولة واحدة."
+    }
+}
+
+ACTIVE_ROULETTE: dict[int, "RouletteSession"] = {}
 
 
 def is_games_channel(ctx: commands.Context) -> bool:
     return ctx.channel.id == GAMES_CHANNEL_ID
 
 
-def start_game_session(channel_id: int, game_name: str, task: asyncio.Task | None = None, view: discord.ui.View | None = None):
-    ACTIVE_GAMES[channel_id] = {
-        "name": game_name,
-        "task": task,
-        "view": view
-    }
+def is_points_admin(member: discord.abc.User) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    is_admin = member.guild_permissions.administrator
+    has_streamer = any(r.name.lower() in ["streamer", "ستريمر"] for r in member.roles)
+    return is_admin or has_streamer
 
 
-def finish_game_session(channel_id: int):
-    ACTIVE_GAMES.pop(channel_id, None)
+def load_roulette_db() -> dict:
+    if not os.path.exists(ROULETTE_DB_PATH):
+        return {"users": {}}
+    try:
+        with open(ROULETTE_DB_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if not isinstance(data, dict) or "users" not in data:
+                return {"users": {}}
+            return data
+    except Exception as e:
+        print(f"Error loading roulette_db.json: {e}")
+        return {"users": {}}
 
 
+def save_roulette_db(data: dict):
+    try:
+        with open(ROULETTE_DB_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Error saving roulette_db.json: {e}")
+
+
+def get_or_create_user(data: dict, user_id: int, username: str = "لاعب") -> dict:
+    uid = str(user_id)
+    if uid not in data["users"]:
+        data["users"][uid] = {
+            "user_id": user_id,
+            "username": username,
+            "points": 0,
+            "wins": 0,
+            "inventory": {
+                "shield": 0,
+                "counter": 0,
+                "protection": 0
+            }
+        }
+    elif username:
+        data["users"][uid]["username"] = username
+    data["users"][uid].setdefault("inventory", {})
+    for k in SHOP_ITEMS:
+        data["users"][uid]["inventory"].setdefault(k, 0)
+    return data["users"][uid]
+
+
+async def db_get_user(user_id: int, username: str = "لاعب") -> dict:
+    async with ROULETTE_DB_LOCK:
+        data = load_roulette_db()
+        rec = get_or_create_user(data, user_id, username)
+        save_roulette_db(data)
+        return json.loads(json.dumps(rec))
+
+
+async def db_add_points(user_id: int, amount: int, username: str = "لاعب", is_win: bool = False) -> dict:
+    async with ROULETTE_DB_LOCK:
+        data = load_roulette_db()
+        rec = get_or_create_user(data, user_id, username)
+        rec["points"] = max(0, int(rec.get("points", 0)) + amount)
+        if is_win:
+            rec["wins"] = int(rec.get("wins", 0)) + 1
+        save_roulette_db(data)
+        return json.loads(json.dumps(rec))
+
+
+async def db_remove_points(user_id: int, amount: int, username: str = "لاعب") -> tuple[bool, str, dict | None, int]:
+    if amount <= 0:
+        return False, "❌ يجب أن يكون عدد النقاط المخصومة أكبر من 0.", None, 0
+
+    async with ROULETTE_DB_LOCK:
+        data = load_roulette_db()
+        rec = get_or_create_user(data, user_id, username)
+        current = int(rec.get("points", 0))
+        if current <= 0:
+            return False, f"ℹ️ رصيد **{username}** يساوي `0 🪙` بالفعل.", None, 0
+
+        deducted = min(current, amount)
+        rec["points"] = current - deducted
+        save_roulette_db(data)
+        return True, "", json.loads(json.dumps(rec)), deducted
+
+
+async def db_transfer_points(
+    sender_id: int,
+    sender_name: str,
+    receiver_id: int,
+    receiver_name: str,
+    amount: int
+) -> tuple[bool, str, dict | None, dict | None]:
+    if amount <= 0:
+        return False, "❌ يجب أن يكون مبلغ التحويل أكبر من 0.", None, None
+
+    async with ROULETTE_DB_LOCK:
+        data = load_roulette_db()
+        sender = get_or_create_user(data, sender_id, sender_name)
+        receiver = get_or_create_user(data, receiver_id, receiver_name)
+
+        if int(sender.get("points", 0)) < amount:
+            return False, f"❌ رصيدك غير كافٍ للتحويل! رصيدك الحالي: **{sender['points']} 🪙**.", None, None
+
+        sender["points"] -= amount
+        receiver["points"] += amount
+        save_roulette_db(data)
+        return True, "", json.loads(json.dumps(sender)), json.loads(json.dumps(receiver))
+
+
+async def db_buy_item(user_id: int, item_id: str, qty: int, username: str = "لاعب") -> tuple[bool, str, dict | None]:
+    item = SHOP_ITEMS.get(item_id)
+    if not item:
+        return False, "❌ الأداة غير موجودة في المتجر.", None
+    if qty < 1:
+        return False, "❌ الكمية يجب أن تكون 1 أو أكثر.", None
+
+    async with ROULETTE_DB_LOCK:
+        data = load_roulette_db()
+        rec = get_or_create_user(data, user_id, username)
+        total_cost = item["price"] * qty
+        if rec["points"] < total_cost:
+            return False, f"❌ نقاطك غير كافية! تحتاج **{total_cost} 🪙** ورصيدك **{rec['points']} 🪙**.", None
+
+        rec["points"] -= total_cost
+        rec["inventory"][item_id] = rec["inventory"].get(item_id, 0) + qty
+        save_roulette_db(data)
+        return True, "", json.loads(json.dumps(rec))
+
+
+async def db_consume_item(user_id: int, item_id: str, username: str = "لاعب") -> bool:
+    async with ROULETTE_DB_LOCK:
+        data = load_roulette_db()
+        rec = get_or_create_user(data, user_id, username)
+        count = rec["inventory"].get(item_id, 0)
+        if count <= 0:
+            return False
+        rec["inventory"][item_id] = count - 1
+        save_roulette_db(data)
+        return True
+
+
+async def db_top_players(limit: int = 10) -> list[dict]:
+    async with ROULETTE_DB_LOCK:
+        data = load_roulette_db()
+        users = list(data.get("users", {}).values())
+        users.sort(key=lambda u: (u.get("points", 0), u.get("wins", 0)), reverse=True)
+        return users[:limit]
+
+
+def format_wheel_circle(players: list[dict], highlighted_idx: int = -1, spinning: bool = False) -> str:
+    if not players:
+        return "```\n( لا يوجد مشاركون حالياً )\n```"
+
+    ring_icons = ["🎯", "🔹", "🔸", "▪️", "▫️", "💠"]
+    lines = []
+    for i, p in enumerate(players):
+        if i == highlighted_idx:
+            lines.append(f"        │ 👉 **[مستهدف]** {p['username']}")
+        else:
+            lines.append(f"        │ {ring_icons[i % len(ring_icons)]} {p['username']}")
+
+    header = "🔄 ═══ 🎡 جاري تدوير العجلة 🎡 ═══ 🔄" if spinning else "🎯 ═══ 🎡 عجلة الروليت 🎡 ═══ 🎯"
+    return "\n".join([
+        header,
+        "        ╭──────────────────────╮",
+        *lines,
+        "        ╰──────────────────────╯"
+    ])
+
+
+# ==========================================
+# محرك لعبة Roulette Battle
+# ==========================================
+class RouletteSession:
+    def __init__(self, channel: discord.TextChannel, organizer: discord.User):
+        self.channel = channel
+        self.channel_id = channel.id
+        self.organizer = {"id": organizer.id, "username": organizer.display_name}
+        self.players: list[dict] = [{"id": organizer.id, "username": organizer.display_name}]
+        self.alive: list[dict] = []
+        self.eliminated: list[dict] = []
+        self.protected_ids: set[int] = set()
+        self.round_shield_used_by: set[int] = set()
+        self.armed_counter_by: int | None = None
+        self.current_target: dict | None = None
+        self.round_num = 0
+        self.phase = "lobby"  # lobby | spinning | choosing | resolving | finished
+        self.reward_granted = False
+        self.lobby_message: discord.Message | None = None
+        self.round_message: discord.Message | None = None
+        self.runner_task: asyncio.Task | None = None
+
+    def build_lobby_embed(self) -> discord.Embed:
+        if self.players:
+            p_list = "\n".join(f"{i+1}. **{p['username']}** <@{p['id']}>" for i, p in enumerate(self.players))
+        else:
+            p_list = "_لا يوجد مشاركون بعد._"
+
+        return discord.Embed(
+            title="🎯 Roulette Battle — روليت باتل",
+            description=(
+                f"تم فتح لعبة جديدة بواسطة **{self.organizer['username']}** (<@{self.organizer['id']}>).\n"
+                f"الحد الأدنى للبدء: **{MIN_PLAYERS}** لاعبين.\n\n"
+                f"**المشاركون ({len(self.players)}):**\n{p_list}"
+            ),
+            color=0x7c3aed
+        ).set_footer(text="فوز الجولة يمنحك 20 نقطة 🪙 • فقط منظم اللعبة يبدأ الجولة ويقصي")
+
+    def build_round_embed(self, wheel_text: str, status_note: str = "") -> discord.Embed:
+        alive_lines = []
+        for idx, p in enumerate(self.alive):
+            is_target = self.current_target and self.current_target["id"] == p["id"]
+            is_prot = p["id"] in self.protected_ids
+            prefix = "🎯 " if is_target else ""
+            suffix = " ❤️" if is_prot else ""
+            alive_lines.append(f"{idx+1}. {prefix}**{p['username']}**{suffix}")
+
+        eliminated_str = "، ".join(f"~~{p['username']}~~" for p in self.eliminated) if self.eliminated else "_لا أحد بعد_"
+        target_str = (
+            f"🎯 **{self.current_target['username']}** (<@{self.current_target['id']}>)"
+            if self.current_target else "—"
+        )
+
+        desc = (
+            f"{wheel_text}\n\n"
+            f"**اللاعب المستهدف:** {target_str}\n"
+            f"**اللاعبون المتبقون ({len(self.alive)}):**\n" + ("\n".join(alive_lines) if alive_lines else "—") + "\n\n"
+            f"**المُقصَون:** {eliminated_str}"
+        )
+        if status_note:
+            desc += f"\n\n📌 **تحديث الجولة:** {status_note}"
+
+        return discord.Embed(
+            title=f"🎯 Roulette Battle — الجولة {self.round_num}",
+            description=desc,
+            color=0xe11d48
+        ).set_footer(text="اختر لاعباً من الأزرار لإخراجه • ❤️ تعني محمي هذه الجولة")
+
+    async def start_round_loop(self):
+        try:
+            while self.phase not in ("finished",):
+                if len(self.alive) <= 1:
+                    await self.finish_with_winner()
+                    return
+
+                self.round_num += 1
+                self.phase = "spinning"
+                self.round_shield_used_by.clear()
+                self.armed_counter_by = None
+                self.current_target = None
+
+                chosen_idx = random.randrange(len(self.alive))
+                chosen_player = self.alive[chosen_idx]
+
+                self.round_message = await self.channel.send(
+                    embed=self.build_round_embed(
+                        format_wheel_circle(self.alive, 0, spinning=True),
+                        "جاري دوران عجلة الروليت..."
+                    )
+                )
+
+                steps = min(8, max(4, len(self.alive) * 2))
+                for s in range(steps):
+                    if self.phase != "spinning":
+                        return
+                    await self.round_message.edit(
+                        embed=self.build_round_embed(
+                            format_wheel_circle(self.alive, s % len(self.alive), spinning=True),
+                            "تتحرك العجلة..."
+                        )
+                    )
+                    await asyncio.sleep(0.45)
+
+                if self.phase != "spinning":
+                    return
+
+                # فحص أداة الحماية ❤️
+                if chosen_player["id"] in self.protected_ids:
+                    self.protected_ids.discard(chosen_player["id"])
+                    await self.round_message.edit(
+                        embed=self.build_round_embed(
+                            format_wheel_circle(self.alive, chosen_idx, spinning=False),
+                            f"❤️ اللاعب **{chosen_player['username']}** محمي هذه الجولة بأداة الحماية! جاري إعادة التدوير..."
+                        )
+                    )
+                    await asyncio.sleep(1.8)
+                    continue
+
+                self.current_target = chosen_player
+                self.phase = "choosing"
+                view = RoundActionView(self)
+                await self.round_message.edit(
+                    embed=self.build_round_embed(
+                        format_wheel_circle(self.alive, chosen_idx, spinning=False),
+                        f"تم اختيار **{chosen_player['username']}**. بانتظار قرار المنظم أو استخدام الأدوات."
+                    ),
+                    view=view
+                )
+
+                while self.phase == "choosing":
+                    await asyncio.sleep(0.5)
+
+                if self.phase == "finished":
+                    return
+
+                if len(self.alive) <= 1:
+                    await self.finish_with_winner()
+                    return
+
+                await asyncio.sleep(1.5)
+        except asyncio.CancelledError:
+            pass
+
+    async def finish_with_winner(self):
+        if self.phase == "finished":
+            return
+        self.phase = "finished"
+        winner = self.alive[0] if self.alive else None
+        updated = None
+
+        if winner and not self.reward_granted:
+            self.reward_granted = True
+            updated = await db_add_points(winner["id"], WIN_REWARD_POINTS, winner["username"], is_win=True)
+
+        ACTIVE_ROULETTE.pop(self.channel_id, None)
+
+        if winner:
+            desc = (
+                f"🎉 الفائز الأخير هو: **{winner['username']}** (<@{winner['id']}>)!\n"
+                f"🪙 حصل على **+{WIN_REWARD_POINTS} نقطة**.\n"
+                f"📊 إجمالي نقاطه الآن: **{updated['points'] if updated else 0} 🪙**"
+            )
+        else:
+            desc = "انتهت اللعبة بدون فائز."
+
+        embed = discord.Embed(title="🏆 انتهت لعبة Roulette Battle!", description=desc, color=0x10b981)
+        await self.channel.send(embed=embed)
+
+    async def cancel_session(self):
+        self.phase = "finished"
+        if self.runner_task and not self.runner_task.done():
+            self.runner_task.cancel()
+        ACTIVE_ROULETTE.pop(self.channel_id, None)
+
+
+class LobbyView(discord.ui.View):
+    def __init__(self, session: RouletteSession):
+        super().__init__(timeout=300)
+        self.session = session
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.session.phase != "lobby" or self.session.channel_id not in ACTIVE_ROULETTE:
+            await interaction.response.send_message("❌ هذه الجولة غير متاحة أو انتهت.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="دخول اللعبة", style=discord.ButtonStyle.success, emoji="➕")
+    async def join_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if any(p["id"] == uid for p in self.session.players):
+            await interaction.response.send_message("⚠️ أنت منضم بالفعل في هذه الجولة!", ephemeral=True)
+            return
+
+        self.session.players.append({"id": uid, "username": interaction.user.display_name})
+        await db_get_user(uid, interaction.user.display_name)
+        await interaction.response.edit_message(embed=self.session.build_lobby_embed(), view=self)
+
+    @discord.ui.button(label="خروج", style=discord.ButtonStyle.secondary, emoji="🚪")
+    async def leave_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if uid == self.session.organizer["id"]:
+            await interaction.response.send_message("⚠️ منظم اللعبة لا يمكنه الخروج، استخدم `!roulette end` لإنهاء اللعبة.", ephemeral=True)
+            return
+
+        before = len(self.session.players)
+        self.session.players = [p for p in self.session.players if p["id"] != uid]
+        if len(self.session.players) == before:
+            await interaction.response.send_message("❌ لست منضماً إلى هذه اللعبة.", ephemeral=True)
+            return
+
+        await interaction.response.edit_message(embed=self.session.build_lobby_embed(), view=self)
+
+    @discord.ui.button(label="بدء الجولة", style=discord.ButtonStyle.primary, emoji="▶️")
+    async def start_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.session.organizer["id"]:
+            await interaction.response.send_message("❌ فقط منظم اللعبة يملك صلاحية بدء الجولة.", ephemeral=True)
+            return
+
+        if len(self.session.players) < MIN_PLAYERS:
+            await interaction.response.send_message(
+                f"❌ يجب انضمام **{MIN_PLAYERS}** لاعبين على الأقل للبدء (العدد الحالي: {len(self.session.players)}).",
+                ephemeral=True
+            )
+            return
+
+        self.session.alive = list(self.session.players)
+        self.session.eliminated = []
+        self.session.protected_ids.clear()
+        self.session.phase = "running"
+
+        for child in self.children:
+            child.disabled = True
+        self.stop()
+
+        await interaction.response.edit_message(embed=self.session.build_lobby_embed(), view=self)
+        self.session.runner_task = asyncio.create_task(self.session.start_round_loop())
+
+
+class PlayerElimButton(discord.ui.Button):
+    def __init__(self, session: RouletteSession, player: dict, row: int):
+        super().__init__(
+            label=player["username"][:75],
+            emoji="🎯",
+            style=discord.ButtonStyle.danger,
+            row=row
+        )
+        self.session = session
+        self.player = player
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.session.phase != "choosing" or self.session.channel_id not in ACTIVE_ROULETTE:
+            await interaction.response.send_message("❌ هذه الجولة غير نشطة أو انتهت.", ephemeral=True)
+            return
+
+        if interaction.user.id != self.session.organizer["id"]:
+            await interaction.response.send_message("❌ فقط منظم اللعبة يملك صلاحية اختيار لاعب لإخراجه.", ephemeral=True)
+            return
+
+        victim_id = self.player["id"]
+        if any(p["id"] == victim_id for p in self.session.eliminated):
+            await interaction.response.send_message("❌ هذا اللاعب تم إخراجه مسبقاً!", ephemeral=True)
+            return
+
+        clicked_player = next((p for p in self.session.alive if p["id"] == victim_id), None)
+        if not clicked_player:
+            await interaction.response.send_message("❌ اللاعب غير موجود ضمن المتبقين.", ephemeral=True)
+            return
+
+        self.session.phase = "resolving"
+        for child in self.view.children:
+            child.disabled = True
+        self.view.stop()
+
+        target = self.session.current_target
+        note = ""
+
+        if target and self.session.armed_counter_by == target["id"] and victim_id == target["id"]:
+            self.session.armed_counter_by = None
+            self.session.alive = [p for p in self.session.alive if p["id"] != clicked_player["id"]]
+            self.session.eliminated.append(clicked_player)
+            note = f"⚔️ ردّ **{target['username']}** الهجمة المرتدة وأقصى **{clicked_player['username']}** بدلاً من نفسه!"
+        elif target and victim_id == target["id"] and target["id"] in self.session.round_shield_used_by:
+            self.session.round_shield_used_by.discard(target["id"])
+            note = f"🛡️ **{target['username']}** صد الإقصاء بواسطة **الدرع** وبقي في اللعبة!"
+        else:
+            self.session.alive = [p for p in self.session.alive if p["id"] != clicked_player["id"]]
+            self.session.eliminated.append(clicked_player)
+            note = f"❌ تم إقصاء **{clicked_player['username']}** من الجولة."
+
+        await interaction.response.edit_message(
+            embed=self.session.build_round_embed(format_wheel_circle(self.session.alive, -1, spinning=False), note),
+            view=self.view
+        )
+
+
+class RoundActionView(discord.ui.View):
+    def __init__(self, session: RouletteSession):
+        super().__init__(timeout=None)
+        self.session = session
+
+        selectable = [
+            p for p in session.alive
+            if not any(e["id"] == p["id"] for e in session.eliminated)
+        ][:20]
+
+        for idx, p in enumerate(selectable):
+            self.add_item(PlayerElimButton(session, p, row=idx // 5))
+
+        tool_row = (len(selectable) - 1) // 5 + 1 if selectable else 0
+        tool_row = min(tool_row, 4)
+
+        shield_btn = discord.ui.Button(label="درع 🛡️", style=discord.ButtonStyle.secondary, row=tool_row)
+        shield_btn.callback = self.use_shield
+        self.add_item(shield_btn)
+
+        counter_btn = discord.ui.Button(label="هجمة مرتدة ⚔️", style=discord.ButtonStyle.secondary, row=tool_row)
+        counter_btn.callback = self.use_counter
+        self.add_item(counter_btn)
+
+    async def use_shield(self, interaction: discord.Interaction):
+        if self.session.phase != "choosing" or not self.session.current_target:
+            await interaction.response.send_message("❌ لا يمكن استخدام الدرع في هذا الوقت.", ephemeral=True)
+            return
+        target_id = self.session.current_target["id"]
+        if interaction.user.id != target_id:
+            await interaction.response.send_message("❌ فقط اللاعب المستهدف يمكنه تفعيل الدرع.", ephemeral=True)
+            return
+        if target_id in self.session.round_shield_used_by:
+            await interaction.response.send_message("⚠️ لقد فعّلت الدرع في هذه الجولة.", ephemeral=True)
+            return
+
+        consumed = await db_consume_item(target_id, "shield", interaction.user.display_name)
+        if not consumed:
+            await interaction.response.send_message("❌ لا تملك أداة الدرع 🛡️ في مخزونك.", ephemeral=True)
+            return
+
+        self.session.round_shield_used_by.add(target_id)
+        await interaction.response.send_message("🛡️ تم تفعيل **الدرع**! لن يتم إقصاؤك عند محاولة إخراجك هذه الجولة.", ephemeral=True)
+
+    async def use_counter(self, interaction: discord.Interaction):
+        if self.session.phase != "choosing" or not self.session.current_target:
+            await interaction.response.send_message("❌ لا يمكن استخدام الهجمة المرتدة في هذا الوقت.", ephemeral=True)
+            return
+        target_id = self.session.current_target["id"]
+        if interaction.user.id != target_id:
+            await interaction.response.send_message("❌ فقط اللاعب المستهدف يمكنه تفعيل الهجمة المرتدة.", ephemeral=True)
+            return
+
+        consumed = await db_consume_item(target_id, "counter", interaction.user.display_name)
+        if not consumed:
+            await interaction.response.send_message("❌ لا تملك أداة الهجمة المرتدة ⚔️ في مخزونك.", ephemeral=True)
+            return
+
+        self.session.armed_counter_by = target_id
+        await interaction.response.send_message(
+            "⚔️ تم تجهيز **الهجمة المرتدة**! إذا حاول المنظم إخراجك الآن، سيرتد الهجوم ويُقصى اللاعب الذي اختاره المنظم بدلاً منك.",
+            ephemeral=True
+        )
+
+
+# ==========================================
+# دوال مساعدة للتذاكر والتقديم
+# ==========================================
 def can_review_application(member: discord.abc.User) -> bool:
     if not isinstance(member, discord.Member):
         return False
@@ -116,142 +668,6 @@ async def get_and_increment_ticket_number(guild: discord.Guild) -> int:
             print(f"Could not update logs channel topic counter: {e}")
 
     return next_num
-
-
-# ==========================================
-# لوبي لعبة الروليت (تايمر 60 ثانية + زر انضمام)
-# ==========================================
-class RouletteLobbyView(discord.ui.View):
-    def __init__(self, ctx: commands.Context, min_players: int = 2, max_players: int = 50):
-        super().__init__(timeout=LOBBY_START_SECONDS)
-        self.ctx = ctx
-        self.channel_id = ctx.channel.id
-        self.host = ctx.author
-        self.min_players = min_players
-        self.max_players = max_players
-        self.players: list[discord.Member] = [ctx.author]
-        self.started = False
-        self.cancelled = False
-        self.message: discord.Message | None = None
-        self.deadline = asyncio.get_running_loop().time() + LOBBY_START_SECONDS
-
-    def remaining_seconds(self) -> int:
-        return max(0, int(round(self.deadline - asyncio.get_running_loop().time())))
-
-    def build_embed(self) -> discord.Embed:
-        players_text = "\n".join([f"{i+1}. {p.mention}" for i, p in enumerate(self.players)])
-        rem = self.remaining_seconds()
-        status_line = f"⏳ **تايمر البدء:** `{rem}` ثانية" if not self.started and not self.cancelled else "🎡 **تم البدء**"
-        embed = discord.Embed(
-            title="🎡 لوبي لعبة: روليت",
-            description=(
-                "بدء لعبة العجلة الدوارة بين أعضاء السيرفر.\n\n"
-                f"{status_line}\n"
-                f"**المضيف:** {self.host.mention}\n"
-                f"**العدد المطلوب:** من `{self.min_players}` إلى `{self.max_players}` لاعبين\n\n"
-                f"**اللاعبون المنضمون ({len(self.players)}/{self.max_players}):**\n{players_text}"
-            ),
-            color=0x7c3aed
-        )
-        embed.set_footer(text="مدة التايمر دقيقة (60 ثانية) • اضغط (انضمام) للمشاركة")
-        return embed
-
-    async def spin_roulette(self):
-        chosen = random.choice(self.players)
-        finish_game_session(self.channel_id)
-        await self.ctx.send(f"🎡 **روليت!** العجلة دارت بين المشاركين ووقفت على: {chosen.mention}")
-
-    @discord.ui.button(label="انضمام", style=discord.ButtonStyle.success, emoji="➕")
-    async def join_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.started or self.cancelled:
-            await interaction.response.send_message("❌ انتهى وقت الانضمام لهذه الجولة.", ephemeral=True)
-            return
-
-        if interaction.user in self.players:
-            if interaction.user.id == self.host.id:
-                await interaction.response.send_message("ℹ️ أنت مضيف الروليت ومنضم بالفعل.", ephemeral=True)
-                return
-            self.players.remove(interaction.user)
-            await interaction.response.edit_message(embed=self.build_embed(), view=self)
-            return
-
-        if len(self.players) >= self.max_players:
-            await interaction.response.send_message("❌ اكتمل العدد الأقصى للاعبين!", ephemeral=True)
-            return
-
-        self.players.append(interaction.user)
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="بدء اللعبة", style=discord.ButtonStyle.primary, emoji="▶️")
-    async def start_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
-        if interaction.user.id != self.host.id and not is_admin:
-            await interaction.response.send_message("❌ فقط منشئ اللعبة يقدر يضغط بدء اللعبة.", ephemeral=True)
-            return
-
-        if len(self.players) < self.min_players:
-            await interaction.response.send_message(
-                f"❌ العدد غير كافٍ! تحتاج على الأقل **{self.min_players}** لاعبين للبدء.",
-                ephemeral=True
-            )
-            return
-
-        self.started = True
-        for child in self.children:
-            child.disabled = True
-        self.stop()
-        await interaction.response.edit_message(
-            content="🚀 بدأت لعبة **روليت** بمشاركة: " + " ".join(p.mention for p in self.players),
-            embed=self.build_embed(),
-            view=self
-        )
-        await self.spin_roulette()
-
-    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.danger, emoji="🛑")
-    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
-        if interaction.user.id != self.host.id and not is_admin:
-            await interaction.response.send_message("❌ فقط منشئ اللعبة يقدر يلغيها.", ephemeral=True)
-            return
-
-        self.cancelled = True
-        for child in self.children:
-            child.disabled = True
-        self.stop()
-        finish_game_session(self.channel_id)
-        await interaction.response.edit_message(
-            content=f"🛑 تم إلغاء لعبة **روليت** بواسطة {interaction.user.mention}.",
-            view=self
-        )
-
-    async def on_timeout(self):
-        if self.started or self.cancelled:
-            return
-        for child in self.children:
-            child.disabled = True
-
-        if len(self.players) >= self.min_players:
-            self.started = True
-            if self.message:
-                try:
-                    await self.message.edit(
-                        content="⏰ انتهت الدقيقة! بدأت لعبة **روليت** تلقائياً.",
-                        embed=self.build_embed(),
-                        view=self
-                    )
-                except Exception:
-                    pass
-            await self.spin_roulette()
-        else:
-            finish_game_session(self.channel_id)
-            if self.message:
-                try:
-                    await self.message.edit(
-                        content="⌛ انتهت الدقيقة ولم يكتمل عدد اللاعبين المطلوب للعبة **روليت**.",
-                        view=self
-                    )
-                except Exception:
-                    pass
 
 
 # ==========================================
@@ -548,50 +964,333 @@ def check_admin_or_streamer(interaction: discord.Interaction) -> bool:
 
 
 # ==========================================
-# أوامر الروليت (!) — في الروم المخصص فقط
+# أوامر Roulette Battle (بدون سلاش !)
 # ==========================================
-@bot.command(name="توقيف")
-async def stop_game(ctx: commands.Context):
+@bot.command(name="العاب", aliases=["اوامر-الالعاب"])
+async def games_commands_list(ctx: commands.Context):
+    embed = discord.Embed(
+        title="🎮 قائمة أوامر الألعاب — Roulette Battle",
+        description=(
+            f"الروم المخصص للعبة: <#{GAMES_CHANNEL_ID}>\n"
+            f"مكافأة الفوز: **+{WIN_REWARD_POINTS} نقطة 🪙**\n\n"
+            "**🎯 أوامر اللعبة:**\n"
+            "`!roulette start` — بدء لعبة جديدة وفتح لوحة الانضمام\n"
+            "`!roulette join` — الانضمام إلى اللعبة الحالية\n"
+            "`!roulette end` — إنهاء اللعبة الحالية (للمنظم أو المشرف)\n\n"
+            "**🪙 أوامر النقاط والتحويل:**\n"
+            "`!points` — عرض نقاطك وعدد انتصاراتك\n"
+            "`!تحويل @العضو <العدد>` — تحويل نقاط من رصيدك إلى عضو آخر\n"
+            "`!اعطاء @العضو <العدد>` — إعطاء نقاط لعضو (للإدارة)\n"
+            "`!خصم @العضو <العدد>` — خصم نقاط من عضو (للإدارة)\n"
+            "`!top` — عرض قائمة أفضل اللاعبين حسب النقاط\n\n"
+            "**🛒 أوامر المتجر والأدوات:**\n"
+            "`!shop` — عرض المتجر والأسعار وكم تملك من كل أداة\n"
+            "`!buy <shield|counter|protection> [الكمية]` — شراء أداة من المتجر\n"
+            "`!inventory` — عرض حقيبة أدواتك\n"
+            "`!use protection` — تفعيل أداة الحماية ❤️ للجولة الحالية"
+        ),
+        color=0x7c3aed
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="roulette")
+async def roulette_cmd(ctx: commands.Context, subcommand: str = ""):
     if not is_games_channel(ctx):
+        await ctx.send(f"❌ أوامر اللعبة تشتغل فقط في روم <#{GAMES_CHANNEL_ID}>!")
         return
 
-    current = ACTIVE_GAMES.get(ctx.channel.id)
-    if not current:
-        await ctx.send("ℹ️ لا توجد أي لعبة شغالة حالياً في هذا الروم.")
+    sub = subcommand.lower().strip()
+
+    if sub == "start":
+        if ctx.channel.id in ACTIVE_ROULETTE:
+            await ctx.send("⚠️ توجد لعبة روليت نشطة بالفعل في هذا الروم! استخدم `!roulette end` لإنهائها أولاً.")
+            return
+
+        await db_get_user(ctx.author.id, ctx.author.display_name)
+        session = RouletteSession(ctx.channel, ctx.author)
+        ACTIVE_ROULETTE[ctx.channel.id] = session
+        view = LobbyView(session)
+        msg = await ctx.send(embed=session.build_lobby_embed(), view=view)
+        session.lobby_message = msg
         return
 
-    task = current.get("task")
-    if task and not task.done():
-        task.cancel()
+    if sub == "join":
+        session = ACTIVE_ROULETTE.get(ctx.channel.id)
+        if not session:
+            await ctx.send("❌ لا توجد لعبة نشطة في هذا الروم. ابدأ واحدة عبر `!roulette start`.")
+            return
+        if session.phase != "lobby":
+            await ctx.send("⚠️ اللعبة بدأت بالفعل، لا يمكن الانضمام الآن.")
+            return
+        if any(p["id"] == ctx.author.id for p in session.players):
+            await ctx.send("⚠️ أنت منضم بالفعل في هذه الجولة!")
+            return
 
-    view = current.get("view")
-    if view:
-        if hasattr(view, "cancelled"):
-            view.cancelled = True
-        for child in view.children:
-            child.disabled = True
-        view.stop()
-
-    game_name = current["name"]
-    finish_game_session(ctx.channel.id)
-    await ctx.send(f"🛑 تم إيقاف لعبة **{game_name}** بواسطة {ctx.author.mention}.")
-
-
-@bot.command(name="روليت")
-async def game_roulette(ctx: commands.Context):
-    if not is_games_channel(ctx):
-        await ctx.send(f"❌ لعبة الروليت تشتغل فقط في روم <#{GAMES_CHANNEL_ID}>!")
+        session.players.append({"id": ctx.author.id, "username": ctx.author.display_name})
+        await db_get_user(ctx.author.id, ctx.author.display_name)
+        if session.lobby_message:
+            try:
+                await session.lobby_message.edit(embed=session.build_lobby_embed())
+            except Exception:
+                pass
+        await ctx.send(f"✅ انضم {ctx.author.mention} إلى لعبة **Roulette Battle**!")
         return
 
-    current = ACTIVE_GAMES.get(ctx.channel.id)
-    if current:
-        await ctx.send(f"⚠️ توجد لعبة شغالة حالياً (**{current['name']}**)! انتظر حتى تنتهي أو اكتب `!توقيف` لإيقافها.")
+    if sub == "end":
+        session = ACTIVE_ROULETTE.get(ctx.channel.id)
+        if not session:
+            await ctx.send("ℹ️ لا توجد لعبة نشطة في هذا الروم لإنهائها.")
+            return
+        is_admin = isinstance(ctx.author, discord.Member) and ctx.author.guild_permissions.administrator
+        if ctx.author.id != session.organizer["id"] and not is_admin:
+            await ctx.send("❌ فقط منظم اللعبة أو المشرف العام يمكنه إنهاء اللعبة.")
+            return
+
+        await session.cancel_session()
+        await ctx.send(f"🛑 تم إنهاء لعبة **Roulette Battle** بواسطة {ctx.author.mention}.")
         return
 
-    lobby_view = RouletteLobbyView(ctx, min_players=2, max_players=50)
-    start_game_session(ctx.channel.id, "روليت", view=lobby_view)
-    msg = await ctx.send(embed=lobby_view.build_embed(), view=lobby_view)
-    lobby_view.message = msg
+    await ctx.send(
+        "📌 الاستخدام الصحيح:\n"
+        "`!roulette start` — بدء لعبة\n"
+        "`!roulette join` — دخول اللعبة\n"
+        "`!roulette end` — إنهاء اللعبة"
+    )
+
+
+@bot.command(name="points")
+async def points_cmd(ctx: commands.Context):
+    target = ctx.message.mentions[0] if ctx.message.mentions else ctx.author
+    rec = await db_get_user(target.id, target.display_name)
+    embed = discord.Embed(
+        title="🪙 رصيد النقاط",
+        description=(
+            f"**اللاعب:** **{target.display_name}** ({target.mention})\n"
+            f"**النقاط:** **{rec['points']} 🪙**\n"
+            f"**عدد الانتصارات:** **{rec['wins']}**"
+        ),
+        color=0xf59e0b
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="اعطاء", aliases=["givepoints", "addpoints"])
+async def give_points_cmd(ctx: commands.Context, member: discord.Member = None, amount: int = 0):
+    if not is_points_admin(ctx.author):
+        await ctx.send("❌ عذراً، هذا الأمر مخصص للإدارة وحاملي رتبة **Streamer** فقط!")
+        return
+
+    if not member or member.bot:
+        await ctx.send("📌 الاستخدام الصحيح: `!اعطاء @العضو <العدد>`")
+        return
+
+    if amount <= 0:
+        await ctx.send("❌ يجب كتابة عدد نقاط أكبر من `0`.")
+        return
+
+    updated = await db_add_points(member.id, amount, member.display_name, is_win=False)
+    embed = discord.Embed(
+        title="✅ تم إعطاء نقاط",
+        description=(
+            f"**المستلم:** {member.mention}\n"
+            f"**النقاط المضافة:** `+{amount} 🪙`\n"
+            f"**الرصيد الجديد:** **{updated['points']} 🪙**\n"
+            f"**بواسطة:** {ctx.author.mention}"
+        ),
+        color=0x10b981
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="خصم", aliases=["removepoints", "deductpoints"])
+async def remove_points_cmd(ctx: commands.Context, member: discord.Member = None, amount: int = 0):
+    if not is_points_admin(ctx.author):
+        await ctx.send("❌ عذراً، هذا الأمر مخصص للإدارة وحاملي رتبة **Streamer** فقط!")
+        return
+
+    if not member or member.bot:
+        await ctx.send("📌 الاستخدام الصحيح: `!خصم @العضو <العدد>`")
+        return
+
+    if amount <= 0:
+        await ctx.send("❌ يجب كتابة عدد نقاط أكبر من `0` للخصم.")
+        return
+
+    ok, err_msg, updated, deducted = await db_remove_points(member.id, amount, member.display_name)
+    if not ok or not updated:
+        await ctx.send(err_msg)
+        return
+
+    embed = discord.Embed(
+        title="🔻 تم خصم نقاط",
+        description=(
+            f"**العضو:** {member.mention}\n"
+            f"**النقاط المخصومة:** `-{deducted} 🪙`\n"
+            f"**الرصيد المتبقي:** **{updated['points']} 🪙**\n"
+            f"**بواسطة:** {ctx.author.mention}"
+        ),
+        color=0xef4444
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="تحويل", aliases=["transfer", "pay"])
+async def transfer_points_cmd(ctx: commands.Context, member: discord.Member = None, amount: int = 0):
+    if not member or member.bot:
+        await ctx.send("📌 الاستخدام الصحيح: `!تحويل @العضو <العدد>`")
+        return
+
+    if member.id == ctx.author.id:
+        await ctx.send("⚠️ لا يمكنك تحويل النقاط لنفسك!")
+        return
+
+    if amount <= 0:
+        await ctx.send("❌ يجب كتابة عدد نقاط أكبر من `0` للتحويل.")
+        return
+
+    ok, err_msg, sender_rec, receiver_rec = await db_transfer_points(
+        ctx.author.id,
+        ctx.author.display_name,
+        member.id,
+        member.display_name,
+        amount
+    )
+    if not ok or not sender_rec or not receiver_rec:
+        await ctx.send(err_msg)
+        return
+
+    embed = discord.Embed(
+        title="💸 تم تحويل النقاط بنجاح",
+        description=(
+            f"**المُحوِّل:** {ctx.author.mention} (الرصيد المتبقي: **{sender_rec['points']} 🪙**)\n"
+            f"**المُستلِم:** {member.mention} (الرصيد الجديد: **{receiver_rec['points']} 🪙**)\n"
+            f"**المبلغ المحوّل:** **{amount} 🪙**"
+        ),
+        color=0x3b82f6
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="shop")
+async def shop_cmd(ctx: commands.Context):
+    rec = await db_get_user(ctx.author.id, ctx.author.display_name)
+    inv = rec.get("inventory", {})
+    sections = []
+    for item in SHOP_ITEMS.values():
+        owned = inv.get(item["id"], 0)
+        sections.append(
+            f"{item['emoji']} **{item['name']}** (`{item['id']}`) — السعر: **{item['price']} 🪙**\n"
+            f"📝 {item['desc']}\n"
+            f"🎒 تملك حالياً: **{owned}**"
+        )
+
+    embed = discord.Embed(
+        title="🛒 متجر أدوات Roulette Battle",
+        description=(
+            f"رصيدك الحالي: **{rec['points']} 🪙**\n"
+            f"للشراء اكتب: `!buy <shield|counter|protection> [الكمية]`\n\n" +
+            "\n\n".join(sections)
+        ),
+        color=0x3b82f6
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="buy")
+async def buy_cmd(ctx: commands.Context, raw_item: str = "", qty: int = 1):
+    alias_map = {
+        "shield": "shield",
+        "درع": "shield",
+        "counter": "counter",
+        "هجمة": "counter",
+        "مرتدة": "counter",
+        "protection": "protection",
+        "حماية": "protection"
+    }
+    item_id = alias_map.get(raw_item.lower().strip())
+    if not item_id:
+        await ctx.send("❌ حدد الأداة بشكل صحيح: `!buy shield` أو `!buy counter` أو `!buy protection`.")
+        return
+
+    ok, msg, updated = await db_buy_item(ctx.author.id, item_id, qty, ctx.author.display_name)
+    if not ok or not updated:
+        await ctx.send(msg)
+        return
+
+    item = SHOP_ITEMS[item_id]
+    total = item["price"] * qty
+    await ctx.send(
+        f"✅ تم شراء **{qty}× {item['emoji']} {item['name']}** مقابل **{total} 🪙**.\n"
+        f"🎒 رصيدك المتبقي: **{updated['points']} 🪙** | المخزون الجديد: **{updated['inventory'][item_id]}**"
+    )
+
+
+@bot.command(name="inventory", aliases=["inv"])
+async def inventory_cmd(ctx: commands.Context):
+    rec = await db_get_user(ctx.author.id, ctx.author.display_name)
+    inv = rec.get("inventory", {})
+    embed = discord.Embed(
+        title="🎒 حقيبة الأدوات",
+        description=(
+            f"**اللاعب:** **{ctx.author.display_name}**\n"
+            f"**النقاط:** **{rec['points']} 🪙**\n\n"
+            f"🛡️ **الدرع:** `{inv.get('shield', 0)}`\n"
+            f"⚔️ **الهجمة المرتدة:** `{inv.get('counter', 0)}`\n"
+            f"❤️ **الحماية:** `{inv.get('protection', 0)}`\n\n"
+            f"لتفعيل **الحماية ❤️** في لعبتك الحالية: اكتب `!use protection`"
+        ),
+        color=0x8b5cf6
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="use")
+async def use_cmd(ctx: commands.Context, tool_name: str = ""):
+    if tool_name.lower().strip() not in ("protection", "حماية"):
+        await ctx.send("📌 اكتب `!use protection` لتفعيل الحماية في الجولة.")
+        return
+
+    session = ACTIVE_ROULETTE.get(ctx.channel.id)
+    if not session or session.phase == "finished":
+        await ctx.send("❌ لا توجد لعبة نشطة في هذا الروم لتفعيل الحماية فيها.")
+        return
+
+    if not any(p["id"] == ctx.author.id for p in session.alive):
+        await ctx.send("❌ لست من اللاعبين المتبقين في هذه الجولة.")
+        return
+
+    if ctx.author.id in session.protected_ids:
+        await ctx.send("⚠️ لديك حماية مفعّلة بالفعل لهذه الجولة.")
+        return
+
+    consumed = await db_consume_item(ctx.author.id, "protection", ctx.author.display_name)
+    if not consumed:
+        await ctx.send("❌ لا تملك أداة الحماية ❤️ في مخزونك.")
+        return
+
+    session.protected_ids.add(ctx.author.id)
+    await ctx.send("❤️ تم تفعيل أداة **الحماية** لك! لن يتم اختيارك أو استهدافك خلال الجولة القادمة.")
+
+
+@bot.command(name="top")
+async def top_cmd(ctx: commands.Context):
+    top_list = await db_top_players(10)
+    if not top_list:
+        await ctx.send("ℹ️ لا توجد بيانات نقاط مسجلة حتى الآن.")
+        return
+
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [
+        f"{medals[i] if i < 3 else f'{i+1}.'} **{u.get('username', 'لاعب')}** — **{u.get('points', 0)} 🪙** ({u.get('wins', 0)} فوز)"
+        for i, u in enumerate(top_list)
+    ]
+    embed = discord.Embed(
+        title="🏆 قائمة المتصدرين — Roulette Battle",
+        description="\n".join(lines),
+        color=0xeab308
+    )
+    await ctx.send(embed=embed)
 
 
 # ==========================================
