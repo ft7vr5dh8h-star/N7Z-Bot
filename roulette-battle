@@ -1,9 +1,0 @@
-roulette-battle/
-├── package.json
-├── index.js
-├── data/
-│   └── database.json        (يُنشأ تلقائياً لحفظ النقاط والأدوات)
-└── utils/
-    ├── storage.js           (حفظ وقراءة النقاط والمخزون بشكل دائم)
-    ├── wheel.js             (رسم وتأثير دوران عجلة الروليت)
-    └── gameManager.js       (إدارة الجولات، الأدوات، المتجر، واللاعبين)
