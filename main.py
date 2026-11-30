@@ -1,18 +1,30 @@
 import os
 import re
 import json
+import math
 import random
 import asyncio
+import io
+from urllib.parse import quote
 import discord
 from discord import app_commands
 from discord.ext import commands
-import io
+from aiohttp import web
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PIL_AVAILABLE = True
+except Exception:
+    PIL_AVAILABLE = False
 
 # جلب التوكن من متغيرات البيئة في رايلواي
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 if not DISCORD_TOKEN:
     raise ValueError("خطأ: لم يتم العثور على متغير البيئة DISCORD_TOKEN.")
+
+WEB_PORT = int(os.getenv("PORT", "8080"))
+WHEEL_BASE_URL = os.getenv("WHEEL_BASE_URL", f"http://localhost:{WEB_PORT}").rstrip("/")
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -81,6 +93,12 @@ SHOP_ITEMS = {
         "desc": "يحمي اللاعب من الإقصاء مرة واحدة عند اختياره للإقصاء."
     }
 }
+
+SLICE_COLORS = [
+    "#7c3aed", "#e11d48", "#0284c7", "#059669",
+    "#d97706", "#9333ea", "#db2777", "#2563eb",
+    "#0d9488", "#ea580c", "#4f46e5", "#c026d3"
+]
 
 ACTIVE_ROULETTE: dict[int, "RouletteSession"] = {}
 
@@ -253,6 +271,304 @@ async def db_top_players(limit: int = 10) -> list[dict]:
         return users[:limit]
 
 
+def compute_winner_index_for_angle(num_players: int, angle_deg: float) -> int:
+    """
+    السهم الثابت في أعلى العجلة يقع عند زاوية -90 درجة في إحداثيات الكانفاس (أعلى المنتصف).
+    نحسب أي قطاع متساوٍ يقع تحت السهم عند زاوية الدوران angle_deg.
+    """
+    if num_players <= 0:
+        return 0
+    slice_deg = 360.0 / num_players
+    # زاوية القطاع 0 تبدأ من -90 (الأعلى) وتدور مع عقارب الساعة بزيادة angle_deg
+    pointer_relative = (-angle_deg) % 360.0
+    idx = int(pointer_relative // slice_deg) % num_players
+    return idx
+
+
+def render_wheel_png_bytes(players: list[dict], angle_deg: float, highlighted_id: int | None = None) -> bytes | None:
+    if not PIL_AVAILABLE or not players:
+        return None
+
+    size = 640
+    cx, cy = size // 2, size // 2
+    radius = 255
+    img = Image.new("RGBA", (size, size), (15, 23, 42, 255))
+    draw = ImageDraw.Draw(img)
+
+    # حلقة خارجية
+    draw.ellipse([cx - radius - 10, cy - radius - 10, cx + radius + 10, cy + radius + 10], outline=(139, 92, 246, 255), width=6)
+
+    n = len(players)
+    slice_deg = 360.0 / n
+
+    for i, p in enumerate(players):
+        start_deg = -90.0 + angle_deg + i * slice_deg
+        end_deg = start_deg + slice_deg
+        hex_color = SLICE_COLORS[i % len(SLICE_COLORS)].lstrip("#")
+        rgb = tuple(int(hex_color[j:j+2], 16) for j in (0, 2, 4)) + (255,)
+        if highlighted_id is not None and p["id"] == highlighted_id:
+            rgb = (250, 204, 21, 255)
+
+        draw.pieslice([cx - radius, cy - radius, cx + radius, cy + radius], start=start_deg, end=end_deg, fill=rgb, outline=(255, 255, 255, 255), width=3)
+
+        mid_rad = math.radians(start_deg + slice_deg / 2.0)
+        tx = cx + int((radius * 0.62) * math.cos(mid_rad))
+        ty = cy + int((radius * 0.62) * math.sin(mid_rad))
+        label = str(p["username"])[:14]
+        draw.text((tx - len(label) * 4, ty - 7), label, fill=(255, 255, 255, 255))
+
+    # مركز العجلة
+    draw.ellipse([cx - 34, cy - 34, cx + 34, cy + 34], fill=(15, 23, 42, 255), outline=(255, 255, 255, 255), width=4)
+
+    # السهم الثابت في الأعلى
+    pointer = [
+        (cx, cy - radius + 12),
+        (cx - 22, cy - radius - 26),
+        (cx + 22, cy - radius - 26)
+    ]
+    draw.polygon(pointer, fill=(239, 68, 68, 255), outline=(255, 255, 255, 255))
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf.getvalue()
+
+
+WHEEL_HTML_PAGE = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>عجلة الروليت الدائرية — Roulette Battle</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #1e1b4b, #090d16 70%);
+      color: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      gap: 16px;
+    }
+    .header {
+      text-align: center;
+    }
+    .header h1 { margin: 0 0 6px; font-size: 1.6rem; }
+    .status-pill {
+      display: inline-block;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(124, 58, 237, 0.25);
+      border: 1px solid rgba(167, 139, 250, 0.5);
+      font-size: 0.95rem;
+    }
+    .wheel-stage {
+      position: relative;
+      width: 440px;
+      max-width: 92vw;
+      aspect-ratio: 1 / 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .top-pointer {
+      position: absolute;
+      top: -8px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      width: 0;
+      height: 0;
+      border-left: 20px solid transparent;
+      border-right: 20px solid transparent;
+      border-top: 42px solid #ef4444;
+      filter: drop-shadow(0 4px 10px rgba(239, 68, 68, 0.7));
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      box-shadow: 0 0 40px rgba(124, 58, 237, 0.35);
+    }
+    .winner-box {
+      padding: 10px 18px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      font-size: 1.05rem;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1 id="title">🎯 عجلة الروليت الدائرية</h1>
+    <div class="status-pill" id="status">جاري الاتصال باللعبة...</div>
+  </div>
+
+  <div class="wheel-stage">
+    <div class="top-pointer"></div>
+    <canvas id="wheel" width="800" height="800"></canvas>
+  </div>
+
+  <div class="winner-box" id="targetBox">في انتظار الجولة...</div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const channelId = params.get("channel") || "";
+    const canvas = document.getElementById("wheel");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+    const targetEl = document.getElementById("targetBox");
+    const titleEl = document.getElementById("title");
+
+    const colors = [
+      "#7c3aed", "#e11d48", "#0284c7", "#059669",
+      "#d97706", "#9333ea", "#db2777", "#2563eb",
+      "#0d9488", "#ea580c", "#4f46e5", "#c026d3"
+    ];
+
+    let state = {
+      players: [],
+      angle_deg: 0,
+      phase: "lobby",
+      round_num: 0,
+      target: null,
+      spin_start_ts: null,
+      spin_duration_s: 4.5,
+      spin_start_angle: 0,
+      spin_target_angle: 0
+    };
+
+    function easeOutCubic(t) {
+      return 1 - Math.pow(1 - t, 3);
+    }
+
+    function getCurrentAngle() {
+      if (state.phase === "spinning" && state.spin_start_ts) {
+        const now = Date.now() / 1000.0;
+        const elapsed = Math.max(0, now - state.spin_start_ts);
+        const progress = Math.min(1, elapsed / state.spin_duration_s);
+        const eased = easeOutCubic(progress);
+        return state.spin_start_angle + (state.spin_target_angle - state.spin_start_angle) * eased;
+      }
+      return state.angle_deg || 0;
+    }
+
+    function drawWheel(angleDeg) {
+      const w = canvas.width;
+      const h = canvas.height;
+      const cx = w / 2;
+      const cy = h / 2;
+      const r = w / 2 - 22;
+
+      ctx.clearRect(0, 0, w, h);
+
+      const players = state.players || [];
+      if (!players.length) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fillStyle = "#1e293b";
+        ctx.fill();
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "bold 28px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("لا يوجد لاعبون", cx, cy);
+        return;
+      }
+
+      const n = players.length;
+      const sliceRad = (Math.PI * 2) / n;
+      const rotRad = (angleDeg * Math.PI) / 180.0;
+
+      for (let i = 0; i < n; i++) {
+        const startAngle = -Math.PI / 2 + rotRad + i * sliceRad;
+        const endAngle = startAngle + sliceRad;
+
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, r, startAngle, endAngle);
+        ctx.closePath();
+
+        const isHighlighted = state.target && state.target.id === players[i].id && state.phase !== "spinning";
+        ctx.fillStyle = isHighlighted ? "#eab308" : colors[i % colors.length];
+        ctx.fill();
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(startAngle + sliceRad / 2);
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = isHighlighted ? "#0f172a" : "#ffffff";
+        ctx.font = "bold 24px sans-serif";
+        const nameText = String(players[i].username).slice(0, 16);
+        ctx.fillText(nameText, r - 28, 0);
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, 42, 0, Math.PI * 2);
+      ctx.fillStyle = "#0f172a";
+      ctx.fill();
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+    }
+
+    function renderLoop() {
+      const angle = getCurrentAngle();
+      drawWheel(angle);
+
+      if (state.phase === "spinning") {
+        statusEl.textContent = `🔄 الجولة ${state.round_num} — العجلة تدور وتتحرك...`;
+        targetEl.textContent = "⏳ بانتظار توقف السهم على اللاعب...";
+      } else if (state.target) {
+        statusEl.textContent = `🎯 الجولة ${state.round_num} — توقفت العجلة`;
+        targetEl.textContent = `اللاعب المختار عند السهم: ${state.target.username}`;
+      } else if (state.phase === "lobby") {
+        statusEl.textContent = `قائمة الانضمام (${(state.players || []).length} لاعب)`;
+        targetEl.textContent = "بانتظار بدء الجولة من المنظم";
+      } else {
+        statusEl.textContent = "انتهت الجولة";
+        targetEl.textContent = "—";
+      }
+
+      requestAnimationFrame(renderLoop);
+    }
+
+    async function pollState() {
+      if (!channelId) return;
+      try {
+        const res = await fetch(`/api/wheel/${encodeURIComponent(channelId)}?t=${Date.now()}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.ok) {
+            state = data.state;
+            titleEl.textContent = `🎯 عجلة الروليت — ${data.state.round_num ? "الجولة " + data.state.round_num : "قائمة اللاعبين"}`;
+          }
+        }
+      } catch (e) {}
+    }
+
+    pollState();
+    setInterval(pollState, 350);
+    renderLoop();
+  </script>
+</body>
+</html>
+"""
+
+
 def build_shop_embed(rec: dict) -> discord.Embed:
     inv = rec.get("inventory", {})
     ar_names = {"counter": "هجمة", "protection": "حماية", "shield": "درع"}
@@ -361,29 +677,8 @@ async def activate_protection_for_user(session: "RouletteSession", user: discord
     return True, "❤️ تم تفعيل أداة **الحماية** لك! لن يتم اختيارك أو استهدافك خلال الجولة القادمة."
 
 
-def format_wheel_circle(players: list[dict], highlighted_idx: int = -1, spinning: bool = False) -> str:
-    if not players:
-        return "```\n( لا يوجد مشاركون حالياً )\n```"
-
-    ring_icons = ["🎯", "🔹", "🔸", "▪️", "▫️", "💠"]
-    lines = []
-    for i, p in enumerate(players):
-        if i == highlighted_idx:
-            lines.append(f"        │ 👉 **[مستهدف]** {p['username']}")
-        else:
-            lines.append(f"        │ {ring_icons[i % len(ring_icons)]} {p['username']}")
-
-    header = "🔄 ═══ 🎡 جاري تدوير العجلة 🎡 ═══ 🔄" if spinning else "🎯 ═══ 🎡 عجلة الروليت 🎡 ═══ 🎯"
-    return "\n".join([
-        header,
-        "        ╭──────────────────────╮",
-        *lines,
-        "        ╰──────────────────────╯"
-    ])
-
-
 # ==========================================
-# محرك لعبة Roulette Battle
+# محرك لعبة Roulette Battle + عجلة دائرية حقيقية
 # ==========================================
 class RouletteSession:
     def __init__(self, channel: discord.TextChannel, organizer: discord.User):
@@ -400,9 +695,39 @@ class RouletteSession:
         self.round_num = 0
         self.phase = "lobby"
         self.reward_granted = False
+
+        # حالة الدوران الحقيقي للعجلة الدائرية
+        self.angle_deg: float = 0.0
+        self.spin_start_ts: float | None = None
+        self.spin_duration_s: float = 4.5
+        self.spin_start_angle: float = 0.0
+        self.spin_target_angle: float = 0.0
+
         self.lobby_message: discord.Message | None = None
         self.round_message: discord.Message | None = None
         self.runner_task: asyncio.Task | None = None
+
+    def wheel_url(self) -> str:
+        return f"{WHEEL_BASE_URL}/wheel?channel={self.channel_id}"
+
+    def wheel_image_url(self) -> str:
+        nonce = int((self.spin_start_ts or 0) * 1000) + int(self.angle_deg * 10) + self.round_num
+        return f"{WHEEL_BASE_URL}/api/wheel/{self.channel_id}/image.png?v={nonce}"
+
+    def to_wheel_state(self) -> dict:
+        active_list = self.alive if self.phase != "lobby" else self.players
+        return {
+            "channel_id": self.channel_id,
+            "phase": self.phase,
+            "round_num": self.round_num,
+            "players": active_list,
+            "angle_deg": self.angle_deg,
+            "target": self.current_target,
+            "spin_start_ts": self.spin_start_ts,
+            "spin_duration_s": self.spin_duration_s,
+            "spin_start_angle": self.spin_start_angle,
+            "spin_target_angle": self.spin_target_angle,
+        }
 
     def build_lobby_embed(self) -> discord.Embed:
         if self.players:
@@ -415,13 +740,14 @@ class RouletteSession:
             description=(
                 f"تم فتح لعبة جديدة بواسطة **{self.organizer['username']}** (<@{self.organizer['id']}>).\n"
                 f"الحد الأدنى للبدء: **{MIN_PLAYERS}** لاعبين.\n"
+                f"🎡 رابط العجلة الدائرية المباشرة: [فتح العجلة الدائرية]({self.wheel_url()})\n"
                 f"🛒 المتجر متاح الآن في قائمة الانضمام فقط.\n\n"
                 f"**المشاركون ({len(self.players)}):**\n{p_list}"
             ),
             color=0x7c3aed
         ).set_footer(text="فوز الجولة يمنحك 20 نقطة 🪙 • المتجر متاح فقط في قائمة الانضمام")
 
-    def build_round_embed(self, wheel_text: str, status_note: str = "") -> discord.Embed:
+    def build_round_embed(self, status_note: str = "", attach_png: bool = False) -> discord.Embed:
         alive_lines = []
         for idx, p in enumerate(self.alive):
             is_target = self.current_target and self.current_target["id"] == p["id"]
@@ -437,7 +763,8 @@ class RouletteSession:
         )
 
         desc = (
-            f"{wheel_text}\n\n"
+            f"🎡 **العجلة الدائرية المباشرة:** [شاهد العجلة وهي تدور]({self.wheel_url()})\n"
+            f"⬆️ **السهم ثابت أعلى العجلة** — والقطاع الذي يقف عنده هو اللاعب المختار.\n\n"
             f"**اللاعب المستهدف:** {target_str}\n"
             f"**اللاعبون المتبقون ({len(self.alive)}):**\n" + ("\n".join(alive_lines) if alive_lines else "—") + "\n\n"
             f"**المُقصَون:** {eliminated_str}"
@@ -445,11 +772,23 @@ class RouletteSession:
         if status_note:
             desc += f"\n\n📌 **تحديث الجولة:** {status_note}"
 
-        return discord.Embed(
+        embed = discord.Embed(
             title=f"🎯 Roulette Battle — الجولة {self.round_num}",
             description=desc,
             color=0xe11d48
-        ).set_footer(text="اختر لاعباً من الأزرار لإخراجه • ❤️ تعني محمي هذه الجولة")
+        )
+        if attach_png and PIL_AVAILABLE:
+            embed.set_image(url="attachment://wheel.png")
+        embed.set_footer(text="اختر لاعباً من الأزرار لإخراجه • ❤️ تعني محمي هذه الجولة")
+        return embed
+
+    def _build_discord_file(self, highlighted_id: int | None = None) -> discord.File | None:
+        if not PIL_AVAILABLE or not self.alive:
+            return None
+        png_bytes = render_wheel_png_bytes(self.alive, self.angle_deg, highlighted_id=highlighted_id)
+        if not png_bytes:
+            return None
+        return discord.File(io.BytesIO(png_bytes), filename="wheel.png")
 
     async def start_round_loop(self):
         try:
@@ -464,52 +803,116 @@ class RouletteSession:
                 self.armed_counter_by = None
                 self.current_target = None
 
-                chosen_idx = random.randrange(len(self.alive))
+                n = len(self.alive)
+                chosen_idx = random.randrange(n)
                 chosen_player = self.alive[chosen_idx]
+                slice_deg = 360.0 / n
 
-                self.round_message = await self.channel.send(
-                    embed=self.build_round_embed(
-                        format_wheel_circle(self.alive, 0, spinning=True),
-                        "جاري دوران عجلة الروليت..."
+                # نختار زاوية داخل قطاع اللاعب المختار بحيث يقف عند السهم العلوي (-90)
+                center_offset = (chosen_idx + 0.5) * slice_deg
+                desired_mod = (-center_offset) % 360.0
+                current_mod = self.angle_deg % 360.0
+                delta_to_target = (desired_mod - current_mod) % 360.0
+                extra_spins = 360.0 * random.randint(4, 6)
+
+                self.spin_start_ts = asyncio.get_running_loop().time()
+                self.spin_duration_s = 4.2
+                self.spin_start_angle = self.angle_deg
+                self.spin_target_angle = self.angle_deg + extra_spins + delta_to_target
+
+                first_file = self._build_discord_file()
+                if first_file:
+                    self.round_message = await self.channel.send(
+                        embed=self.build_round_embed("🔄 بدأت العجلة الدائرية بالدوران وتتسارع ثم تتباطأ تدريجياً...", attach_png=True),
+                        file=first_file
                     )
-                )
+                else:
+                    self.round_message = await self.channel.send(
+                        embed=self.build_round_embed("🔄 بدأت العجلة الدائرية بالدوران... افتح رابط العجلة لمشاهدتها مباشرة.", attach_png=False)
+                    )
 
-                steps = min(8, max(4, len(self.alive) * 2))
-                for s in range(steps):
+                # تحديث الزاوية وتباطؤها تدريجياً على مدى ~4.2 ثانية
+                steps = 7
+                for s in range(1, steps + 1):
                     if self.phase != "spinning":
                         return
-                    await self.round_message.edit(
-                        embed=self.build_round_embed(
-                            format_wheel_circle(self.alive, s % len(self.alive), spinning=True),
-                            "تتحرك العجلة..."
-                        )
-                    )
-                    await asyncio.sleep(0.45)
+                    await asyncio.sleep(self.spin_duration_s / steps)
+                    if self.phase != "spinning":
+                        return
+                    progress = s / steps
+                    eased = 1.0 - ((1.0 - progress) ** 3)
+                    self.angle_deg = self.spin_start_angle + (self.spin_target_angle - self.spin_start_angle) * eased
+
+                    upd_file = self._build_discord_file()
+                    try:
+                        if upd_file:
+                            await self.round_message.edit(
+                                embed=self.build_round_embed(f"🎡 تدور العجلة وتتباطأ... ({int(progress * 100)}%)", attach_png=True),
+                                attachments=[upd_file]
+                            )
+                        else:
+                            await self.round_message.edit(
+                                embed=self.build_round_embed(f"🎡 تدور العجلة وتتباطأ... ({int(progress * 100)}%)", attach_png=False)
+                            )
+                    except Exception:
+                        pass
 
                 if self.phase != "spinning":
                     return
 
+                # توقف العجلة بدقة عند اللاعب المختار
+                self.angle_deg = self.spin_target_angle % 360.0
+                self.spin_start_ts = None
+
                 if chosen_player["id"] in self.protected_ids:
                     self.protected_ids.discard(chosen_player["id"])
-                    await self.round_message.edit(
-                        embed=self.build_round_embed(
-                            format_wheel_circle(self.alive, chosen_idx, spinning=False),
-                            f"❤️ اللاعب **{chosen_player['username']}** محمي هذه الجولة بأداة الحماية! جاري إعادة التدوير..."
-                        )
-                    )
-                    await asyncio.sleep(1.8)
+                    prot_file = self._build_discord_file(highlighted_id=chosen_player["id"])
+                    try:
+                        if prot_file:
+                            await self.round_message.edit(
+                                embed=self.build_round_embed(
+                                    f"❤️ وقفت العجلة عند **{chosen_player['username']}** وهو محمي هذه الجولة بأداة الحماية! جاري التدوير من جديد...",
+                                    attach_png=True
+                                ),
+                                attachments=[prot_file]
+                            )
+                        else:
+                            await self.round_message.edit(
+                                embed=self.build_round_embed(
+                                    f"❤️ وقفت العجلة عند **{chosen_player['username']}** وهو محمي هذه الجولة بأداة الحماية! جاري التدوير من جديد...",
+                                    attach_png=False
+                                )
+                            )
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2.0)
                     continue
 
                 self.current_target = chosen_player
                 self.phase = "choosing"
                 view = RoundActionView(self)
-                await self.round_message.edit(
-                    embed=self.build_round_embed(
-                        format_wheel_circle(self.alive, chosen_idx, spinning=False),
-                        f"تم اختيار **{chosen_player['username']}**. بانتظار قرار المنظم أو استخدام الأدوات."
-                    ),
-                    view=view
-                )
+                stop_file = self._build_discord_file(highlighted_id=chosen_player["id"])
+
+                try:
+                    if stop_file:
+                        await self.round_message.edit(
+                            embed=self.build_round_embed(
+                                f"🎯 توقفت العجلة عند السهم على **{chosen_player['username']}**! اختر اللاعب الذي سيتم إخراجه من الأزرار.",
+                                attach_png=True
+                            ),
+                            attachments=[stop_file],
+                            view=view
+                        )
+                    else:
+                        await self.round_message.edit(
+                            embed=self.build_round_embed(
+                                f"🎯 توقفت العجلة عند السهم على **{chosen_player['username']}**! اختر اللاعب الذي سيتم إخراجه من الأزرار.",
+                                attach_png=False
+                            ),
+                            view=view
+                        )
+                except Exception:
+                    pass
 
                 while self.phase == "choosing":
                     await asyncio.sleep(0.5)
@@ -529,6 +932,7 @@ class RouletteSession:
         if self.phase == "finished":
             return
         self.phase = "finished"
+        self.spin_start_ts = None
         winner = self.alive[0] if self.alive else None
         updated = None
 
@@ -552,6 +956,7 @@ class RouletteSession:
 
     async def cancel_session(self):
         self.phase = "finished"
+        self.spin_start_ts = None
         if self.runner_task and not self.runner_task.done():
             self.runner_task.cancel()
         ACTIVE_ROULETTE.pop(self.channel_id, None)
@@ -707,12 +1112,20 @@ class PlayerElimButton(discord.ui.Button):
         else:
             self.session.alive = [p for p in self.session.alive if p["id"] != clicked_player["id"]]
             self.session.eliminated.append(clicked_player)
-            note = f"❌ تم إقصاء **{clicked_player['username']}** من الجولة."
+            note = f"❌ تم إقصاء **{clicked_player['username']}** من الجولة. تم تحديث العجلة باللاعبين المتبقين."
 
-        await interaction.response.edit_message(
-            embed=self.session.build_round_embed(format_wheel_circle(self.session.alive, -1, spinning=False), note),
-            view=self.view
-        )
+        updated_file = self.session._build_discord_file()
+        if updated_file:
+            await interaction.response.edit_message(
+                embed=self.session.build_round_embed(note, attach_png=True),
+                attachments=[updated_file],
+                view=self.view
+            )
+        else:
+            await interaction.response.edit_message(
+                embed=self.session.build_round_embed(note, attach_png=False),
+                view=self.view
+            )
 
 
 class RoundActionView(discord.ui.View):
@@ -1125,6 +1538,72 @@ async def on_guild_role_delete(role):
     print(f"⚠️ تنبيه أمني خطير: تم حذف رتبة {role.name}")
 
 
+# ==========================================
+# سيرفر الويب للعجلة الدائرية التفاعلية
+# ==========================================
+async def handle_wheel_page(request: web.Request) -> web.Response:
+    return web.Response(text=WHEEL_HTML_PAGE, content_type="text/html", charset="utf-8")
+
+
+async def handle_wheel_api(request: web.Request) -> web.Response:
+    raw_cid = request.match_info.get("channel_id", "")
+    try:
+        cid = int(raw_cid)
+    except ValueError:
+        return web.json_response({"ok": False, "error": "invalid channel id"}, status=400)
+
+    session = ACTIVE_ROULETTE.get(cid)
+    if not session:
+        return web.json_response({
+            "ok": True,
+            "state": {
+                "channel_id": cid,
+                "phase": "finished",
+                "round_num": 0,
+                "players": [],
+                "angle_deg": 0,
+                "target": None,
+                "spin_start_ts": None,
+                "spin_duration_s": 4.5,
+                "spin_start_angle": 0,
+                "spin_target_angle": 0
+            }
+        })
+
+    return web.json_response({"ok": True, "state": session.to_wheel_state()})
+
+
+async def handle_wheel_png(request: web.Request) -> web.Response:
+    raw_cid = request.match_info.get("channel_id", "")
+    try:
+        cid = int(raw_cid)
+    except ValueError:
+        return web.Response(status=400)
+
+    session = ACTIVE_ROULETTE.get(cid)
+    if not session or not session.alive or not PIL_AVAILABLE:
+        return web.Response(status=404)
+
+    target_id = session.current_target["id"] if session.current_target else None
+    png = render_wheel_png_bytes(session.alive, session.angle_deg, highlighted_id=target_id)
+    if not png:
+        return web.Response(status=404)
+
+    return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+async def start_wheel_web_server():
+    app = web.Application()
+    app.router.add_get("/wheel", handle_wheel_page)
+    app.router.add_get("/api/wheel/{channel_id}", handle_wheel_api)
+    app.router.add_get("/api/wheel/{channel_id}/image.png", handle_wheel_png)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", WEB_PORT)
+    await site.start()
+    print(f"Wheel web server running on 0.0.0.0:{WEB_PORT}")
+
+
 @bot.event
 async def on_ready():
     bot.add_view(TicketView())
@@ -1134,408 +1613,6 @@ async def on_ready():
     bot.add_view(ApplyPanelView("تقديم عيال", BOYS_LOGS_CHANNEL_ID, "boys_apply"))
     bot.add_view(ApplicationDecisionView())
 
-    try:
-        bot.tree.copy_global_to(guild=GUILD_ID)
-        synced = await bot.tree.sync(guild=GUILD_ID)
-        print(f"Synced {len(synced)} slash commands successfully to guild {GUILD_ID.id}.")
-    except Exception as e:
-        print(f"Failed to sync slash commands: {e}")
-    print(f"Logged in as {bot.user} successfully, N7Z-Bot is online!")
-
-
-def check_admin_or_streamer(interaction: discord.Interaction) -> bool:
-    is_admin = interaction.user.guild_permissions.administrator
-    has_streamer_role = any(role.name.lower() in ["streamer", "ستريمر"] for role in interaction.user.roles)
-    return is_admin or has_streamer_role
-
-
-# ==========================================
-# أوامر Roulette Battle بالعربي (بدون سلاش !)
-# ==========================================
-@bot.command(name="العاب", aliases=["اوامر-الالعاب", "الالعاب"])
-async def games_commands_list(ctx: commands.Context):
-    embed = discord.Embed(
-        title="🎮 قائمة أوامر الألعاب — Roulette Battle",
-        description=(
-            f"الروم المخصص للعبة: <#{GAMES_CHANNEL_ID}>\n"
-            f"مكافأة الفوز: **+{WIN_REWARD_POINTS} نقطة 🪙**\n\n"
-            "**🎯 أوامر اللعبة (متاحة أيضاً كأزرار داخل اللعبة):**\n"
-            "`!روليت بدء` — بدء لعبة جديدة وفتح لوحة الانضمام\n"
-            "`!روليت دخول` — الانضمام إلى اللعبة الحالية\n"
-            "`!روليت انهاء` — إنهاء اللعبة الحالية (للمنظم أو المشرف)\n\n"
-            "**🪙 أوامر النقاط والتحويل:**\n"
-            "`!نقاطي` — عرض نقاطك وعدد انتصاراتك\n"
-            "`!تحويل @العضو <العدد>` — تحويل نقاط من رصيدك إلى عضو آخر\n"
-            "`!اعطاء @العضو <العدد>` — إعطاء نقاط لعضو (للإدارة)\n"
-            "`!خصم @العضو <العدد>` — خصم نقاط من عضو (للإدارة)\n"
-            "`!المتصدرين` — عرض قائمة أفضل اللاعبين حسب النقاط\n\n"
-            "**🛒 أوامر المتجر والأدوات:**\n"
-            "`!المتجر` — فتح المتجر (متاح فقط في قائمة الانضمام)\n"
-            "`!شراء <هجمة|حماية|درع> [الكمية]` — شراء أداة من المتجر (في قائمة الانضمام)\n"
-            "`!حقيبتي` — عرض حقيبة أدواتك\n"
-            "`!استخدام حماية` — تفعيل أداة الحماية ❤️ للجولة الحالية"
-        ),
-        color=0x7c3aed
-    )
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="روليت", aliases=["roulette"])
-async def roulette_cmd(ctx: commands.Context, subcommand: str = ""):
-    if not is_games_channel(ctx):
-        await ctx.send(f"❌ أوامر اللعبة تشتغل فقط في روم <#{GAMES_CHANNEL_ID}>!")
-        return
-
-    sub = subcommand.lower().strip()
-
-    if sub in ("بدء", "ابدأ", "start"):
-        if ctx.channel.id in ACTIVE_ROULETTE:
-            await ctx.send("⚠️ توجد لعبة روليت نشطة بالفعل في هذا الروم! استخدم `!روليت انهاء` أو زر **إنهاء اللعبة**.")
-            return
-
-        await db_get_user(ctx.author.id, ctx.author.display_name)
-        session = RouletteSession(ctx.channel, ctx.author)
-        ACTIVE_ROULETTE[ctx.channel.id] = session
-        view = LobbyView(session)
-        msg = await ctx.send(embed=session.build_lobby_embed(), view=view)
-        session.lobby_message = msg
-        return
-
-    if sub in ("دخول", "انضمام", "join"):
-        session = ACTIVE_ROULETTE.get(ctx.channel.id)
-        if not session:
-            await ctx.send("❌ لا توجد لعبة نشطة في هذا الروم. ابدأ واحدة عبر `!روليت بدء`.")
-            return
-        if session.phase != "lobby":
-            await ctx.send("⚠️ اللعبة بدأت بالفعل، لا يمكن الانضمام الآن.")
-            return
-        if any(p["id"] == ctx.author.id for p in session.players):
-            await ctx.send("⚠️ أنت منضم بالفعل في هذه الجولة!")
-            return
-
-        session.players.append({"id": ctx.author.id, "username": ctx.author.display_name})
-        await db_get_user(ctx.author.id, ctx.author.display_name)
-        if session.lobby_message:
-            try:
-                await session.lobby_message.edit(embed=session.build_lobby_embed())
-            except Exception:
-                pass
-        await ctx.send(f"✅ انضم {ctx.author.mention} إلى لعبة **Roulette Battle**!")
-        return
-
-    if sub in ("انهاء", "إنهاء", "توقيف", "الغاء", "إلغاء", "end", "stop"):
-        session = ACTIVE_ROULETTE.get(ctx.channel.id)
-        if not session:
-            await ctx.send("ℹ️ لا توجد لعبة نشطة في هذا الروم لإنهائها.")
-            return
-        if not can_end_game(ctx.author, session):
-            await ctx.send("❌ فقط منظم اللعبة أو المشرف العام يمكنه إنهاء اللعبة.")
-            return
-
-        await session.cancel_session()
-        await ctx.send(f"🛑 تم إنهاء لعبة **Roulette Battle** بواسطة {ctx.author.mention}.")
-        return
-
-    await ctx.send(
-        "📌 الاستخدام الصحيح:\n"
-        "`!روليت بدء` — بدء لعبة\n"
-        "`!روليت دخول` — دخول اللعبة\n"
-        "`!روليت انهاء` — إنهاء اللعبة"
-    )
-
-
-@bot.command(name="نقاطي", aliases=["نقاط", "points"])
-async def points_cmd(ctx: commands.Context):
-    target = ctx.message.mentions[0] if ctx.message.mentions else ctx.author
-    rec = await db_get_user(target.id, target.display_name)
-    embed = discord.Embed(
-        title="🪙 رصيد النقاط",
-        description=(
-            f"**اللاعب:** **{target.display_name}** ({target.mention})\n"
-            f"**النقاط:** **{rec['points']} 🪙**\n"
-            f"**عدد الانتصارات:** **{rec['wins']}**"
-        ),
-        color=0xf59e0b
-    )
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="اعطاء", aliases=["إعطاء", "givepoints", "addpoints"])
-async def give_points_cmd(ctx: commands.Context, member: discord.Member = None, amount: int = 0):
-    if not is_points_admin(ctx.author):
-        await ctx.send("❌ عذراً، هذا الأمر مخصص للإدارة وحاملي رتبة **Streamer** فقط!")
-        return
-
-    if not member or member.bot:
-        await ctx.send("📌 الاستخدام الصحيح: `!اعطاء @العضو <العدد>`")
-        return
-
-    if amount <= 0:
-        await ctx.send("❌ يجب كتابة عدد نقاط أكبر من `0`.")
-        return
-
-    updated = await db_add_points(member.id, amount, member.display_name, is_win=False)
-    embed = discord.Embed(
-        title="✅ تم إعطاء نقاط",
-        description=(
-            f"**المستلم:** {member.mention}\n"
-            f"**النقاط المضافة:** `+{amount} 🪙`\n"
-            f"**الرصيد الجديد:** **{updated['points']} 🪙**\n"
-            f"**بواسطة:** {ctx.author.mention}"
-        ),
-        color=0x10b981
-    )
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="خصم", aliases=["removepoints", "deductpoints"])
-async def remove_points_cmd(ctx: commands.Context, member: discord.Member = None, amount: int = 0):
-    if not is_points_admin(ctx.author):
-        await ctx.send("❌ عذراً، هذا الأمر مخصص للإدارة وحاملي رتبة **Streamer** فقط!")
-        return
-
-    if not member or member.bot:
-        await ctx.send("📌 الاستخدام الصحيح: `!خصم @العضو <العدد>`")
-        return
-
-    if amount <= 0:
-        await ctx.send("❌ يجب كتابة عدد نقاط أكبر من `0` للخصم.")
-        return
-
-    ok, err_msg, updated, deducted = await db_remove_points(member.id, amount, member.display_name)
-    if not ok or not updated:
-        await ctx.send(err_msg)
-        return
-
-    embed = discord.Embed(
-        title="🔻 تم خصم نقاط",
-        description=(
-            f"**العضو:** {member.mention}\n"
-            f"**النقاط المخصومة:** `-{deducted} 🪙`\n"
-            f"**الرصيد المتبقي:** **{updated['points']} 🪙**\n"
-            f"**بواسطة:** {ctx.author.mention}"
-        ),
-        color=0xef4444
-    )
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="تحويل", aliases=["transfer", "pay"])
-async def transfer_points_cmd(ctx: commands.Context, member: discord.Member = None, amount: int = 0):
-    if not member or member.bot:
-        await ctx.send("📌 الاستخدام الصحيح: `!تحويل @العضو <العدد>`")
-        return
-
-    if member.id == ctx.author.id:
-        await ctx.send("⚠️ لا يمكنك تحويل النقاط لنفسك!")
-        return
-
-    if amount <= 0:
-        await ctx.send("❌ يجب كتابة عدد نقاط أكبر من `0` للتحويل.")
-        return
-
-    ok, err_msg, sender_rec, receiver_rec = await db_transfer_points(
-        ctx.author.id,
-        ctx.author.display_name,
-        member.id,
-        member.display_name,
-        amount
-    )
-    if not ok or not sender_rec or not receiver_rec:
-        await ctx.send(err_msg)
-        return
-
-    embed = discord.Embed(
-        title="💸 تم تحويل النقاط بنجاح",
-        description=(
-            f"**المُحوِّل:** {ctx.author.mention} (الرصيد المتبقي: **{sender_rec['points']} 🪙**)\n"
-            f"**المُستلِم:** {member.mention} (الرصيد الجديد: **{receiver_rec['points']} 🪙**)\n"
-            f"**المبلغ المحوّل:** **{amount} 🪙**"
-        ),
-        color=0x3b82f6
-    )
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="المتجر", aliases=["متجر", "shop"])
-async def shop_cmd(ctx: commands.Context):
-    session = ACTIVE_ROULETTE.get(ctx.channel.id)
-    if not is_lobby_open(session):
-        await ctx.send("❌ المتجر متاح فقط في **قائمة الانضمام** ولا يعمل بعد بدء اللعبة!")
-        return
-
-    rec = await db_get_user(ctx.author.id, ctx.author.display_name)
-    await ctx.send(embed=build_shop_embed(rec), view=ShopView(ctx.author.id, session))
-
-
-@bot.command(name="شراء", aliases=["buy"])
-async def buy_cmd(ctx: commands.Context, raw_item: str = "", qty: int = 1):
-    session = ACTIVE_ROULETTE.get(ctx.channel.id)
-    if not is_lobby_open(session):
-        await ctx.send("❌ الشراء من المتجر متاح فقط في **قائمة الانضمام** ولا يعمل بعد بدء اللعبة!")
-        return
-
-    alias_map = {
-        "shield": "shield",
-        "درع": "shield",
-        "الدرع": "shield",
-        "counter": "counter",
-        "هجمة": "counter",
-        "هجمة مرتدة": "counter",
-        "مرتدة": "counter",
-        "protection": "protection",
-        "حماية": "protection",
-        "الحماية": "protection"
-    }
-    item_id = alias_map.get(raw_item.lower().strip())
-    if not item_id:
-        await ctx.send("❌ حدد الأداة بشكل صحيح: `!شراء هجمة` أو `!شراء حماية` أو `!شراء درع`.")
-        return
-
-    ok, msg, updated = await db_buy_item(ctx.author.id, item_id, qty, ctx.author.display_name)
-    if not ok or not updated:
-        await ctx.send(msg)
-        return
-
-    item = SHOP_ITEMS[item_id]
-    total = item["price"] * qty
-    await ctx.send(
-        f"✅ تم شراء **{qty}× {item['emoji']} {item['name']}** مقابل **{total} 🪙**.\n"
-        f"🎒 رصيدك المتبقي: **{updated['points']} 🪙** | المخزون الجديد: **{updated['inventory'][item_id]}**"
-    )
-
-
-@bot.command(name="حقيبتي", aliases=["الحقيبة", "ادواتي", "inventory", "inv"])
-async def inventory_cmd(ctx: commands.Context):
-    rec = await db_get_user(ctx.author.id, ctx.author.display_name)
-    inv = rec.get("inventory", {})
-    embed = discord.Embed(
-        title="🎒 حقيبة الأدوات",
-        description=(
-            f"**اللاعب:** **{ctx.author.display_name}**\n"
-            f"**النقاط:** **{rec['points']} 🪙**\n\n"
-            f"⚔️ **الهجمة المرتدة:** `{inv.get('counter', 0)}`\n"
-            f"❤️ **الحماية:** `{inv.get('protection', 0)}`\n"
-            f"🛡️ **الدرع:** `{inv.get('shield', 0)}`\n\n"
-            f"لتفعيل **الحماية ❤️** في لعبتك الحالية: اضغط زر **استخدام حماية ❤️** أو اكتب `!استخدام حماية`"
-        ),
-        color=0x8b5cf6
-    )
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="استخدام", aliases=["فعل", "تفعيل", "use"])
-async def use_cmd(ctx: commands.Context, tool_name: str = ""):
-    if tool_name.lower().strip() not in ("protection", "حماية", "الحماية"):
-        await ctx.send("📌 اكتب `!استخدام حماية` لتفعيل الحماية في الجولة.")
-        return
-
-    session = ACTIVE_ROULETTE.get(ctx.channel.id)
-    ok, msg = await activate_protection_for_user(session, ctx.author)
-    await ctx.send(msg)
-
-
-@bot.command(name="المتصدرين", aliases=["التوب", "توب", "top"])
-async def top_cmd(ctx: commands.Context):
-    top_list = await db_top_players(10)
-    if not top_list:
-        await ctx.send("ℹ️ لا توجد بيانات نقاط مسجلة حتى الآن.")
-        return
-
-    medals = ["🥇", "🥈", "🥉"]
-    lines = [
-        f"{medals[i] if i < 3 else f'{i+1}.'} **{u.get('username', 'لاعب')}** — **{u.get('points', 0)} 🪙** ({u.get('wins', 0)} فوز)"
-        for i, u in enumerate(top_list)
-    ]
-    embed = discord.Embed(
-        title="🏆 قائمة المتصدرين — Roulette Battle",
-        description="\n".join(lines),
-        color=0xeab308
-    )
-    await ctx.send(embed=embed)
-
-
-# ==========================================
-# أوامر السلاش للإدارة والتذاكر والتقديم
-# ==========================================
-@bot.tree.command(name="setup-tickets", description="إرسال لوحة التذاكر إلى الروم المخصص")
-async def setup_tickets(interaction: discord.Interaction):
-    if not check_admin_or_streamer(interaction):
-        await interaction.response.send_message("❌ عذراً، هذا الأمر محمي ولا يملكه إلا حاملو رتبة **Streamer** أو المشرفين!", ephemeral=True)
-        return
-
-    target_channel_id = 1565981889045463051
-    channel = bot.get_channel(target_channel_id)
-
-    if channel:
-        embed = discord.Embed(
-            title="نظام تذاكر N7Z",
-            description="اختر القسم المناسب أدناه لفتح تذكرة وسيقوم فريق العمل بمساعدتك في أسرع وقت.",
-            color=0x2b2d31
-        )
-        await channel.send(embed=embed, view=TicketView())
-        await interaction.response.send_message("✅ تم إرسال لوحة التذاكر إلى روم التذاكر المحدد بنجاح!", ephemeral=True)
-    else:
-        await interaction.response.send_message("❌ لم يتم العثور على الروم بالآيدي المحدد (`1565981889045463051`).", ephemeral=True)
-
-
-@bot.tree.command(name="setup-apply-girls", description="إرسال لوحة تقديم البنات إلى الروم المخصص")
-async def setup_apply_girls(interaction: discord.Interaction):
-    if not check_admin_or_streamer(interaction):
-        await interaction.response.send_message("❌ عذراً، هذا الأمر محمي ولا يملكه إلا حاملو رتبة **Streamer** أو المشرفين!", ephemeral=True)
-        return
-
-    channel = bot.get_channel(GIRLS_PANEL_CHANNEL_ID)
-    if not channel:
-        await interaction.response.send_message(f"❌ لم يتم العثور على روم لوحة تقديم البنات (`{GIRLS_PANEL_CHANNEL_ID}`).", ephemeral=True)
-        return
-
-    embed = discord.Embed(title="✦ N 7 Z", description="تقديم بنات", color=0x2b2d31)
-    view = ApplyPanelView("تقديم بنات", GIRLS_LOGS_CHANNEL_ID, "girls_apply")
-    await channel.send(embed=embed, view=view)
-    await interaction.response.send_message("✅ تم إرسال لوحة تقديم البنات بنجاح!", ephemeral=True)
-
-
-@bot.tree.command(name="setup-apply-boys", description="إرسال لوحة تقديم العيال إلى الروم المخصص")
-async def setup_apply_boys(interaction: discord.Interaction):
-    if not check_admin_or_streamer(interaction):
-        await interaction.response.send_message("❌ عذراً، هذا الأمر محمي ولا يملكه إلا حاملو رتبة **Streamer** أو المشرفين!", ephemeral=True)
-        return
-
-    channel = bot.get_channel(BOYS_PANEL_CHANNEL_ID)
-    if not channel:
-        await interaction.response.send_message(f"❌ لم يتم العثور على روم لوحة تقديم العيال (`{BOYS_PANEL_CHANNEL_ID}`).", ephemeral=True)
-        return
-
-    embed = discord.Embed(title="✦ N 7 Z", description="تقديم عيال", color=0x2b2d31)
-    view = ApplyPanelView("تقديم عيال", BOYS_LOGS_CHANNEL_ID, "boys_apply")
-    await channel.send(embed=embed, view=view)
-    await interaction.response.send_message("✅ تم إرسال لوحة تقديم العيال بنجاح!", ephemeral=True)
-
-
-@bot.tree.command(name="broadcast", description="إرسال برودكاست لجميع الأعضاء بالخاص مع منشن في النهاية")
-@app_commands.describe(message="نص الرسالة المراد إرسالها للجميع بالخاص")
-async def broadcast(interaction: discord.Interaction, message: str):
-    if not check_admin_or_streamer(interaction):
-        await interaction.response.send_message("❌ عذراً، أمر البرودكاست مخصص فقط لحاملي رتبة **Streamer** أو الإدارة!", ephemeral=True)
-        return
-
-    await interaction.response.send_message("⏳ جاري إرسال البرودكاست لجميع أعضاء السيرفر بالخاص...", ephemeral=True)
-
-    success_count = 0
-    fail_count = 0
-
-    for member in interaction.guild.members:
-        if member.bot:
-            continue
-        try:
-            dm_text = f"{message}\n\n{member.mention}"
-            await member.send(dm_text)
-            success_count += 1
-        except Exception:
-            fail_count += 1
-
-    await interaction.followup.send(f"✅ تم إرسال البرودكاست بنجاح!\n📤 تم الإرسال إلى: `{success_count}` عضو\n❌ فشل الإرسال (مغلق الخاص): `{fail_count}` عضو", ephemeral=True)
-
-
-bot.run(DISCORD_TOKEN)
+    if not getattr(bot, "_wheel_server_started", False):
+        bot._wheel_server_started = True
+        asyncio
