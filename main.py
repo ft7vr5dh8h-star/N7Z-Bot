@@ -240,3 +240,4 @@ def build_security_status_embed(guild: discord.Guild, cfg: dict) -> discord.Embe
     on_off = lambda flag: "🟢 مفعل" if cfg.get(flag) else "🔴 معطل"
     lines = [f"**{PROTECTION_LABELS[k]} (`{k}`):** {on_off(k)}" for k in PROTECTION_KEYS]
     return discord.Embed(title="🛡️ إعدادات الحماية الأساسية والمتقدمة", description="\n".join(lines), color=0x7c3aed)
+bot.run(DISCORD_TOKEN)
