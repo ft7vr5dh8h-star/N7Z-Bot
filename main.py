@@ -1,28 +1,16 @@
 import os
 import re
 import json
-import math
-import random
 import asyncio
 import io
 from collections import defaultdict, deque
 import discord
 from discord import app_commands
 from discord.ext import commands
-from aiohttp import web
-
-try:
-    from PIL import Image, ImageDraw
-    PIL_AVAILABLE = True
-except Exception:
-    PIL_AVAILABLE = False
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 if not DISCORD_TOKEN:
     raise ValueError("خطأ: لم يتم العثور على متغير البيئة DISCORD_TOKEN.")
-
-WEB_PORT = int(os.getenv("PORT", "8080"))
-WHEEL_BASE_URL = os.getenv("WHEEL_BASE_URL", f"http://localhost:{WEB_PORT}").rstrip("/")
 
 intents = discord.Intents.default()
 intents.message_content = True
