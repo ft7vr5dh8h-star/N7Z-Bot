@@ -820,3 +820,4 @@ async def broadcast(interaction: discord.Interaction, message: str):
 
 
 bot.run(DISCORD_TOKEN)
+
