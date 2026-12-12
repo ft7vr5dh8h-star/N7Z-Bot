@@ -1,1 +1,18 @@
-١
+{
+  "name": "n7z-bot",
+  "version": "1.0.0",
+  "description": "N7Z Discord Bot",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.4.1",
+    "discord.js": "^14.27.0",
+    "dotenv": "^16.4.7"
+  }
+}
